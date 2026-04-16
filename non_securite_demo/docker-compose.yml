@@ -1,0 +1,25 @@
+version: '3'
+services:
+  non_securite_demo:
+    image: postgres:15
+    container_name: non_securite_demo
+    restart: always
+    ports:
+     - "5416:5432"
+    environment:
+      - POSTGRES_DB=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_USER=postgres
+      - PGDATA=/var/lib/postgresql/data/pgdata
+   
+    volumes:
+      - non_securite_demo_data_15:/var/lib/postgresql/data/pgdata
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf
+volumes:
+  non_securite_demo_data_15:
+
+networks:
+  default:
+    name: net_acpec
+    external: true
+

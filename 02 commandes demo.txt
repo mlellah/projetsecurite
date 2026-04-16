@@ -1,0 +1,204 @@
+================================================================
+  DEMO SÉCURITÉ POSTGRESQL - COMMANDES PRÊTES À COLLER
+  Exposé : Sécurisation PostgreSQL avec SSL/TLS — Avril 2026
+================================================================
+
+################################################################
+#  ÉTAPE 0 — DÉMARRER LES CONTENEURS
+################################################################
+
+docker-compose up -d
+
+docker ps
+
+docker logs securite_demo
+
+################################################################
+#  ÉTAPE 1 — CRÉER LA BASE DE DONNÉES SUR CHAQUE CONTENEUR
+#  Exécuter le fichier 01_setup_demo.sql sur les deux conteneurs
+################################################################
+
+── Sur le conteneur NON SÉCURISÉ (port 5416) ──────────────────
+psql -h localhost -p 5416 -U postgres -d postgres -f 01_setup_demo.sql
+
+── Sur le conteneur SÉCURISÉ (port 5415) ──────────────────────
+psql -h localhost -p 5415 -U postgres -d postgres -f 01_setup_demo.sql
+
+
+################################################################
+#  ÉTAPE 2 — CONNEXIONS PSQL (copier-coller direct)
+################################################################
+
+── Connexion NON SÉCURISÉE ─────────────────────────────────────
+psql "host=localhost port=5416 dbname=demo_securite user=postgres password=postgres"
+
+
+── Connexion SÉCURISÉE SSL ─────────────────────────────────────
+psql "host=localhost port=5415 dbname=demo_securite user=postgres password=postgres sslmode=require"
+
+
+── Connexion SÉCURISÉE en tant qu'analyste (lecture seule) ─────
+psql "host=localhost port=5415 dbname=demo_securite user=analyste password=analyste2026 sslmode=require"
+
+
+################################################################
+#  ÉTAPE 3 — VÉRIFIER LE STATUT SSL
+#  (à coller après connexion psql)
+################################################################
+
+SELECT ssl, version, cipher
+FROM pg_stat_ssl
+WHERE pid = pg_backend_pid();
+
+-- Sans SSL : ssl = false, version = NULL, cipher = NULL
+-- Avec SSL : ssl = true,  version = TLSv1.3, cipher = TLS_AES_256_GCM_SHA384
+
+
+################################################################
+#  ÉTAPE 4 — REQUÊTES SUR DONNÉES SENSIBLES
+#  → Sur port 5416 : Wireshark voit TOUT en clair
+#  → Sur port 5415 : Wireshark voit du bruit chiffré
+################################################################
+
+── Voir les clients (emails, salaires interceptables sans SSL) ──
+SELECT * FROM clients;
+
+── Voir les cartes bancaires (numéros, CVV en clair !) ──────────
+SELECT * FROM cartes_bancaires;
+
+── Voir les mots de passe des employés ──────────────────────────
+SELECT nom, poste, mot_de_passe_hash FROM employes;
+
+── Jointure clients + commandes ─────────────────────────────────
+SELECT c.nom, c.email, cmd.produit, cmd.montant
+FROM clients c
+JOIN commandes cmd ON c.id = cmd.client_id
+ORDER BY cmd.montant DESC;
+
+── Top clients par dépenses ─────────────────────────────────────
+SELECT c.nom, SUM(cmd.montant) AS total_depenses
+FROM clients c
+JOIN commandes cmd ON c.id = cmd.client_id
+GROUP BY c.nom
+ORDER BY total_depenses DESC;
+
+
+################################################################
+#  ÉTAPE 5 — CONTRÔLE D'ACCÈS : rôle analyste
+#  Connexion :
+#  psql "host=localhost port=5415 dbname=demo_securite user=analyste password=analyste2026 sslmode=require"
+################################################################
+
+── Autorisé : SELECT ────────────────────────────────────────────
+SELECT nom, email, ville FROM clients;
+
+── REFUSÉ : DELETE ──────────────────────────────────────────────
+DELETE FROM clients WHERE id = 1;
+
+── REFUSÉ : INSERT ──────────────────────────────────────────────
+INSERT INTO clients (nom, email) VALUES ('Test', 'test@hack.com');
+
+── REFUSÉ : UPDATE ──────────────────────────────────────────────
+UPDATE clients SET salaire = 999999 WHERE id = 1;
+
+
+################################################################
+#  ÉTAPE 6 — PGCRYPTO : CHIFFREMENT AU REPOS
+#  Connexion admin :
+#  psql "host=localhost port=5415 dbname=demo_securite user=postgres password=postgres sslmode=require"
+################################################################
+
+─────────────────────────────────────────────────────────────────
+6.1  Activer pgcrypto
+─────────────────────────────────────────────────────────────────
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+SELECT extname, extversion FROM pg_extension WHERE extname = 'pgcrypto';
+
+─────────────────────────────────────────────────────────────────
+6.2  Chiffrer les numéros de cartes bancaires
+─────────────────────────────────────────────────────────────────
+
+-- Voir AVANT chiffrement (données lisibles)
+SELECT * FROM cartes_bancaires;
+
+-- Chiffrer numero_carte et cvv
+UPDATE cartes_bancaires
+SET numero_carte = pgp_sym_encrypt(numero_carte, 'cle_banque_2026'),
+    cvv          = pgp_sym_encrypt(cvv,          'cle_banque_2026');
+
+-- Voir APRÈS chiffrement (données illisibles en base)
+SELECT * FROM cartes_bancaires;
+
+-- Déchiffrer : retrouver les valeurs originales
+SELECT id,
+       pgp_sym_decrypt(numero_carte::bytea, 'cle_banque_2026') AS numero_carte,
+       pgp_sym_decrypt(cvv::bytea,          'cle_banque_2026') AS cvv,
+       expiration
+FROM cartes_bancaires;
+
+-- Tentative avec mauvaise clé → ERREUR
+SELECT pgp_sym_decrypt(numero_carte::bytea, 'mauvaise_cle')
+FROM cartes_bancaires LIMIT 1;
+
+─────────────────────────────────────────────────────────────────
+6.3  Chiffrer les mots de passe des employés
+─────────────────────────────────────────────────────────────────
+
+-- Voir AVANT chiffrement
+SELECT nom, mot_de_passe_hash FROM employes;
+
+-- Chiffrer
+UPDATE employes
+SET mot_de_passe_hash = pgp_sym_encrypt(mot_de_passe_hash, 'cle_rh_secret');
+
+-- Voir APRÈS (illisible)
+SELECT nom, mot_de_passe_hash FROM employes;
+
+-- Déchiffrer
+SELECT nom,
+       pgp_sym_decrypt(mot_de_passe_hash::bytea, 'cle_rh_secret') AS mdp_original
+FROM employes;
+
+─────────────────────────────────────────────────────────────────
+6.4  Hachage bcrypt avec crypt() — non réversible
+─────────────────────────────────────────────────────────────────
+
+-- Créer un hash bcrypt
+SELECT crypt('monMotDePasse123', gen_salt('bf', 10)) AS hash_bcrypt;
+
+-- Vérifier bon mot de passe → true
+SELECT (crypt('monMotDePasse123', hash) = hash) AS mot_de_passe_correct
+FROM (SELECT crypt('monMotDePasse123', gen_salt('bf', 10)) AS hash) sub;
+
+-- Mauvais mot de passe → false
+SELECT (crypt('mauvaisMotDePasse', hash) = hash) AS mot_de_passe_correct
+FROM (SELECT crypt('monMotDePasse123', gen_salt('bf', 10)) AS hash) sub;
+
+─────────────────────────────────────────────────────────────────
+6.5  Hash SHA-256 et MD5
+─────────────────────────────────────────────────────────────────
+
+SELECT encode(digest('Ali Ould Ahmed', 'sha256'), 'hex') AS sha256;
+
+SELECT encode(digest('Ali Ould Ahmed', 'md5'),    'hex') AS md5;
+
+
+################################################################
+#  ÉTAPE 7 — RÉCAPITULATIF SÉCURITÉ
+################################################################
+
+-- Voir qui est connecté et si SSL est actif
+SELECT pid, usename, ssl, cipher, client_addr
+FROM pg_stat_ssl
+JOIN pg_stat_activity USING (pid);
+
+-- Config SSL du serveur
+SHOW ssl;
+SHOW ssl_cert_file;
+SHOW ssl_key_file;
+
+================================================================
+  FIN — Bonne présentation ce soir !
+================================================================

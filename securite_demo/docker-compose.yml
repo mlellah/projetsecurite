@@ -1,0 +1,39 @@
+version: '3'
+services:
+  securite_demo:
+    image: postgres:15
+    container_name: securite_demo
+    restart: always
+    ports:
+     - "5415:5432"
+    environment:
+      - POSTGRES_DB=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_USER=postgres
+      - PGDATA=/var/lib/postgresql/data/pgdata
+   
+    volumes:
+      - securite_demo_data_15:/var/lib/postgresql/data/pgdata
+# Config PostgreSQL
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf
+      # Contrôle d'accès
+      - ./pg_hba.conf:/etc/postgresql/pg_hba.conf
+ 
+# Certificats SSL (montés dans /tmp pour que le script les copie avec les bons droits)
+      - ./certs/server.crt:/tmp/certs/server.crt:ro
+      - ./certs/server.key:/tmp/certs/server.key:ro
+# Fix permissions certificats
+      - ./fix-permissions.sh:/usr/local/bin/fix-permissions.sh
+    entrypoint: ["/bin/bash", "/usr/local/bin/fix-permissions.sh"]
+    command: >
+      postgres
+        -c config_file=/etc/postgresql/postgresql.conf
+        -c hba_file=/etc/postgresql/pg_hba.conf
+volumes:
+  securite_demo_data_15:
+
+networks:
+  default:
+    name: net_acpec
+    external: true
+
